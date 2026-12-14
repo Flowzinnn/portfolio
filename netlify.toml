@@ -5,3 +5,31 @@
 
 [build.environment]
   NODE_VERSION = "24"
+
+# ── Segurança (OWASP) ─────────────────────────────────────────────
+# Cabeçalhos enviados em todas as páginas do site. A CSP só deixa carregar o que é do próprio
+# site: um script injetado por terceiros não roda. Se um dia colocar Google Analytics, vídeo do
+# YouTube etc., o domínio deles precisa entrar aqui.
+[[headers]]
+  for = "/*"
+  [headers.values]
+    Content-Security-Policy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests"
+    Strict-Transport-Security = "max-age=31536000; includeSubDomains"
+    X-Content-Type-Options = "nosniff"
+    X-Frame-Options = "DENY"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    Permissions-Policy = "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()"
+    Cross-Origin-Opener-Policy = "same-origin"
+
+# O painel não aparece no Google.
+[[headers]]
+  for = "/admin"
+  [headers.values]
+    X-Robots-Tag = "noindex, nofollow"
+    Cache-Control = "no-store"
+
+# Arquivos com hash no nome podem ficar em cache por 1 ano.
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"

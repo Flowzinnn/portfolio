@@ -22,7 +22,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -32,6 +32,37 @@ from .db import Contact, QuizSubmission, make_sessionmaker, utcnow
 from .schemas import ContactIn, ContactOut, ContactStatusIn, QuizIn, QuizOut, QuizSubmissionOut, Summary
 
 log = logging.getLogger("portfolio")
+
+# Maior corpo aceito num POST/PATCH da API (os formulários usam poucos KB).
+MAX_BODY_BYTES = 64 * 1024
+# Senhas do painel mais curtas que isso geram um aviso no log ao iniciar.
+MIN_ADMIN_PASSWORD = 12
+
+# Política de segurança das páginas: só carrega o que é do próprio site.
+CSP = "; ".join(
+    [
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data: blob:",
+        "font-src 'self' data:",
+        "connect-src 'self'",
+        "object-src 'none'",
+        "base-uri 'self'",
+        "form-action 'self'",
+        "frame-ancestors 'none'",
+        "upgrade-insecure-requests",
+    ]
+)
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "X-Frame-Options": "DENY",
+    "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
 
 QUIZ_FIELDS = ["sector", "size", "pain", "channels", "volume", "data", "aiUse", "priority", "budget", "timing"]
 
@@ -55,12 +86,25 @@ class RateLimiter:
         return True
 
 
+def guard(request: Request, per_ip: RateLimiter, total: RateLimiter, message: str) -> None:
+    """Aplica o limite por IP e um limite geral.
+
+    O IP vem de cabeçalhos que um atacante pode falsificar chamando a API direto; o limite geral
+    (que não depende do IP) garante que, mesmo assim, ninguém consiga disparar milhares de envios.
+    """
+    if not per_ip.allow(client_ip(request)) or not total.allow("*"):
+        raise HTTPException(429, message)
+
+
 def client_ip(request: Request) -> str:
-    """IP real do visitante (atrás do túnel da Cloudflare ou do proxy do Netlify ele vem no cabeçalho)."""
+    """IP real do visitante (atrás do proxy do Netlify ou do túnel da Cloudflare ele vem no cabeçalho).
+
+    O do Netlify vem primeiro: ele é preenchido pelo próprio Netlify, não pelo visitante.
+    """
     forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
     return (
-        request.headers.get("cf-connecting-ip")
-        or request.headers.get("x-nf-client-connection-ip")
+        request.headers.get("x-nf-client-connection-ip")
+        or request.headers.get("cf-connecting-ip")
         or forwarded
         or (request.client.host if request.client else "?")
     )
@@ -76,17 +120,55 @@ def notify_webhook(url: str, payload: dict) -> None:
         log.warning("Webhook de lead falhou: %s", exc)
 
 
+def csv_safe(value):
+    """Evita "CSV injection": texto que começa com = + - @ vira fórmula ao abrir no Excel."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
 def csv_response(filename: str, header: list[str], rows: list[list]) -> Response:
     buffer = io.StringIO()
     writer = csv.writer(buffer, delimiter=";")
     writer.writerow(header)
-    writer.writerows(rows)
+    writer.writerows([[csv_safe(cell) for cell in row] for row in rows])
     # BOM para o Excel abrir os acentos certinho
     return Response(
         content="﻿" + buffer.getvalue(),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+class BodyLimitMiddleware:
+    """Recusa corpos maiores que MAX_BODY_BYTES na API, contando os bytes enquanto chegam.
+
+    Funciona com ou sem o cabeçalho Content-Length (envios "em partes" também são contados).
+    """
+
+    def __init__(self, app, max_bytes: int = MAX_BODY_BYTES):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope["path"].startswith("/api/"):
+            return await self.app(scope, receive, send)
+        length = dict(scope["headers"]).get(b"content-length", b"")
+        if length.isdigit() and int(length) > self.max_bytes:
+            return await JSONResponse({"detail": "Envio grande demais"}, status_code=413)(scope, receive, send)
+
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.max_bytes:
+                    raise HTTPException(413, "Envio grande demais")
+            return message
+
+        await self.app(scope, limited_receive, send)
 
 
 def create_app(
@@ -104,6 +186,13 @@ def create_app(
     quiz_limit = RateLimiter(30, 3600)
     contact_limit = RateLimiter(10, 3600)
     failed_login_limit = RateLimiter(10, 900)
+    # Limites gerais, somando todos os visitantes (ver guard()).
+    quiz_total = RateLimiter(300, 3600)
+    contact_total = RateLimiter(60, 3600)
+    failed_login_total = RateLimiter(30, 900)
+
+    if admin_pw and len(admin_pw) < MIN_ADMIN_PASSWORD:
+        log.warning("ADMIN_PASSWORD tem menos de %d caracteres: use uma senha mais longa.", MIN_ADMIN_PASSWORD)
 
     def get_db():
         with SessionLocal() as session:
@@ -115,19 +204,22 @@ def create_app(
         token = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
         if token and secrets.compare_digest(token.encode(), admin_pw.encode()):
             return
-        if not failed_login_limit.allow(client_ip(request)):
-            raise HTTPException(429, "Muitas tentativas. Aguarde alguns minutos.")
+        log.warning("Senha do painel incorreta (ip=%s, rota=%s)", client_ip(request), request.url.path)
+        guard(request, failed_login_limit, failed_login_total, "Muitas tentativas. Aguarde alguns minutos.")
         raise HTTPException(401, "Senha incorreta")
 
     admin_only = [Depends(require_admin)]
 
+    app.add_middleware(BodyLimitMiddleware)
+
     @app.middleware("http")
     async def headers_middleware(request: Request, call_next):
-        response = await call_next(request)
         path = request.url.path
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        response.headers.setdefault("X-Frame-Options", "DENY")
+        response = await call_next(request)
+        for name, value in SECURITY_HEADERS.items():
+            response.headers.setdefault(name, value)
+        if response.headers.get("content-type", "").startswith("text/html"):
+            response.headers.setdefault("Content-Security-Policy", CSP)
         if path.startswith("/assets/"):
             response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         elif path.startswith("/api/"):
@@ -144,8 +236,7 @@ def create_app(
 
     @app.post("/api/quiz", response_model=QuizOut, status_code=201)
     def save_quiz(data: QuizIn, request: Request, db: Session = Depends(get_db)):
-        if not quiz_limit.allow(client_ip(request)):
-            raise HTTPException(429, "Muitos envios. Tente de novo mais tarde.")
+        guard(request, quiz_limit, quiz_total, "Muitos envios. Tente de novo mais tarde.")
         sector = data.answers.get("sector", "")
         row = QuizSubmission(
             lang=data.lang,
@@ -162,8 +253,7 @@ def create_app(
     def save_contact(data: ContactIn, request: Request, background: BackgroundTasks, db: Session = Depends(get_db)):
         if data.website:  # robô preencheu o campo invisível: finge sucesso e descarta
             return {"ok": True}
-        if not contact_limit.allow(client_ip(request)):
-            raise HTTPException(429, "Muitos envios. Tente de novo mais tarde.")
+        guard(request, contact_limit, contact_total, "Muitos envios. Tente de novo mais tarde.")
         quiz_id = data.quiz_id if data.quiz_id and db.get(QuizSubmission, data.quiz_id) else None
         row = Contact(
             name=data.name,

@@ -119,3 +119,72 @@ def test_status_update_and_csv_export(client):
 def test_quiz_rejects_oversized_answers(client):
     res = client.post("/api/quiz", json={"answers": {"sector": "x" * 100}, "solution": "a", "potential": "b"})
     assert res.status_code == 422
+
+
+# ── Segurança (OWASP) ────────────────────────────────────────
+
+
+def test_csv_export_neutralizes_formulas(client):
+    client.post(
+        "/api/contact",
+        json={"name": "=HYPERLINK(\"http://mal.com\")", "email": "a@b.com", "consent": True, "message": "+cmd|' /C calc'!A0"},
+    )
+    csv_text = client.get("/api/admin/export/contatos.csv", headers=AUTH).text
+    assert "'=HYPERLINK" in csv_text
+    assert "'+cmd" in csv_text
+    assert ";=HYPERLINK" not in csv_text
+
+
+def test_rejects_oversized_body(client):
+    big = {"name": "Ana", "email": "a@b.com", "consent": True, "message": "x" * 70_000}
+    assert client.post("/api/contact", json=big).status_code == 413
+
+
+def test_rejects_oversized_body_without_content_length(client):
+    def chunks():
+        yield b'{"name": "Ana", "email": "a@b.com", "consent": true, "message": "'
+        for _ in range(80):
+            yield b"x" * 1024
+        yield b'"}'
+
+    res = client.post("/api/contact", content=chunks(), headers={"Content-Type": "application/json"})
+    assert res.status_code == 413
+
+
+def test_global_limit_blocks_spoofed_ips(client):
+    """Trocar o IP falso a cada envio não fura o limite geral de contatos."""
+    statuses = [
+        client.post(
+            "/api/contact",
+            json={"name": "Robô", "email": "r@b.com", "consent": True},
+            headers={"cf-connecting-ip": f"10.0.0.{i}"},
+        ).status_code
+        for i in range(70)
+    ]
+    assert statuses[:60] == [201] * 60
+    assert set(statuses[60:]) == {429}
+
+
+def test_admin_bruteforce_blocked_even_with_spoofed_ips(client):
+    codes = [
+        client.get("/api/admin/summary", headers={"Authorization": "Bearer errada", "cf-connecting-ip": f"10.1.0.{i}"}).status_code
+        for i in range(35)
+    ]
+    assert codes[:30] == [401] * 30
+    assert set(codes[30:]) == {429}
+
+
+def test_security_headers(client):
+    res = client.get("/api/health")
+    for name in ("X-Content-Type-Options", "X-Frame-Options", "Strict-Transport-Security", "Permissions-Policy", "Referrer-Policy"):
+        assert name in res.headers
+    assert res.headers["Cache-Control"] == "no-store"
+
+
+def test_html_pages_get_csp(tmp_path):
+    (tmp_path / "index.html").write_text("<!doctype html><title>x</title>")
+    app = create_app(database_url=f"sqlite:///{(tmp_path / 't.db').as_posix()}", admin_password="senha-teste", static_dir=tmp_path, lead_webhook_url="")
+    with TestClient(app) as c:
+        res = c.get("/blog")
+    assert "script-src 'self'" in res.headers["Content-Security-Policy"]
+    assert "frame-ancestors 'none'" in res.headers["Content-Security-Policy"]
